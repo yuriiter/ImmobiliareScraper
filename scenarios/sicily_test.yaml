@@ -1,16 +1,15 @@
-name: "Sicily Buy"
-transaction_type: "buy"
-# The 9 provinces of Sicily
-provinces:
-  - agrigento
-  # - caltanissetta
-  # - catania
-  # - enna
-  # - messina
+name: "Immobiliare Sicily Rent"
+# Options: buy | rent-flat | rent-room
+transaction_type: "rent-room"
+
+# Targets can be cities (catania), provinces (catania-provincia), or regions (sicilia)
+targets:
+  - catania
+  # - sicilia
+  # - siracusa-provincia
   # - palermo
-  # - ragusa
-  # - siracusa
-  # - trapani
-# Filter: Max 14k Euro, Good condition, Houses/Villas (no garages/land)
-url_filters: "con-prezzo_10000,prezzo-min_8000,nuova-costruzione,buono-stato,aste_no,senza-inquilini"
+
+# Filters are formatted as query parameters just like on the site
+url_filters: "prezzoMinimo=100&prezzoMassimo=180"
+
 deep_scrape: true

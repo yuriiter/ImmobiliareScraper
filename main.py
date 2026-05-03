@@ -2,229 +2,210 @@ import os
 import time
 import argparse
 import yaml
-import sys
 import csv
 import random
 import requests
 import datetime
-import re
 import json
+import re
+from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 from seleniumbase import SB
 
 # --- CONFIGURATION ---
-USER_DATA_DIR = os.path.join(os.getcwd(), "idealista_profile")
-TRANSACTION_MAP = {"buy": "vendita-case", "rent-flat": "affitto-case", "rent-room": "affito-stanze"}
+USER_DATA_DIR = os.path.join(os.getcwd(), "immobiliare_profile")
+TRANSACTION_MAP = {
+    "buy": "vendita-case", 
+    "rent-flat": "affitto-case", 
+    "rent-room": "affitto-stanze"
+}
 
 def get_timestamp():
-    return datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+    return datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
 def download_listing_images(image_urls, listing_id, base_img_folder):
     listing_folder = os.path.join(base_img_folder, str(listing_id))
     os.makedirs(listing_folder, exist_ok=True)
     
-    saved_paths =[]
+    # CRITICAL: Added Referer and fixed headers to bypass 403 errors
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Referer": "https://www.immobiliare.it/",
+        "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
     }
 
-    for i, url in enumerate(image_urls[:15]):
+    saved_paths = []
+    # Filter out None values and limit to 15
+    valid_urls = [u for u in image_urls if u][:15]
+
+    for i, url in enumerate(valid_urls):
         try:
-            target_url = url.replace("WEB_DETAIL-M-L", "WEB_DETAIL")
-            response = requests.get(target_url, headers=headers, timeout=10)
+            # Convert thumbnails/medium to highest res xxl
+            # Immobiliare URLs usually look like .../image/12345/xxs-c.jpg
+            target_url = re.sub(r'/(xxs-c|m-c|xs-c|s-c|cover-m-c)\.jpg', '/xxl.jpg', url)
+            
+            response = requests.get(target_url, headers=headers, timeout=15)
+            
+            # If XXL doesn't exist, try the original URL
+            if response.status_code != 200:
+                response = requests.get(url, headers=headers, timeout=15)
+
             if response.status_code == 200:
-                file_name = f"{i+1}.jpg"
-                path = os.path.join(listing_folder, file_name)
-                with open(path, "wb") as f:
+                ext = ".jpg" # Default
+                if "image/webp" in response.headers.get("Content-Type", ""): ext = ".webp"
+                
+                file_name = f"{i+1}{ext}"
+                with open(os.path.join(listing_folder, file_name), "wb") as f:
                     f.write(response.content)
-                saved_paths.append(f"images/{listing_id}/{file_name}")
-            time.sleep(random.uniform(0.3, 0.8))
+                saved_paths.append(file_name)
+            
+            time.sleep(random.uniform(0.3, 0.7))
         except Exception as e:
-            print(f"      ⚠️ Image {i} failed for {listing_id}: {e}")
+            print(f"      ⚠️ Image {i} download error: {e}")
+            continue
             
-    return f"images/{listing_id}/"
+    return f"images/{listing_id}/" if saved_paths else "failed"
 
-# --- PARSING LOGIC (NOW USING BEAUTIFULSOUP) ---
+# --- STABLE PARSING LOGIC ---
 
-def extract_card_data(article_soup):
+def extract_card_data(li_soup):
     try:
-        item_id = article_soup.get("data-element-id")
-        if not item_id: return None
+        item_id = li_soup.get("id")
+        if not item_id or not item_id.isdigit(): return None
         
-        link_el = article_soup.select_one(".item-link")
-        title = link_el.text.strip() if link_el else ""
-        url = link_el.get("href") if link_el else ""
+        link_el = li_soup.select_one('a[href*="/annunci/"]')
+        title = link_el.get('title') or link_el.text.strip()
+        url = urljoin("https://www.immobiliare.it", link_el.get("href"))
         
-        # Ensure URL is complete
-        if url and not url.startswith("http"):
-            url = "https://www.idealista.it" + url
-            
-        img_el = article_soup.select_one("picture img")
-        thumb = img_el.get("src") if img_el else ""
+        price_el = li_soup.select_one('.Price_price__kHY5L, [class*="Price_price"]')
+        price = price_el.text.strip() if price_el else "N/A"
         
-        price_el = article_soup.select_one(".item-price")
-        price = price_el.text.strip() if price_el else ""
-        
-        rooms = ""
-        size = ""
-        details = article_soup.select(".item-detail")
-        if details:
-            if len(details) > 0: rooms = details[0].text.strip()
-            if len(details) > 1: size = details[1].text.strip()
+        feature_divs = li_soup.select('div[aria-label]')
+        features = [f.get("aria-label") for f in feature_divs]
+
+        # Grab thumbnail just in case deep scrape is off
+        img_el = li_soup.select_one('img[src*="im-cdn.it"]')
+        thumb = img_el.get("src") if img_el else None
 
         return {
             "id": item_id,
             "title": title,
             "url": url,
             "price": price,
-            "rooms": rooms,
-            "size": size,
-            "main_image_url": thumb
+            "features": " | ".join(features),
+            "thumb": thumb
         }
     except Exception as e:
-        print(f"      ⚠️ Extract card error: {e}")
         return None
 
 def extract_deep_details(html_source):
-    details = {
-        "full_description": "",
-        "all_features": "",
-        "image_urls":[]
-    }
+    details = {"description": "", "all_features": "", "image_urls": []}
     try:
         soup = BeautifulSoup(html_source, "html.parser")
+        script_tag = soup.find("script", id="__NEXT_DATA__")
         
-        desc_el = soup.select_one(".adCommentsLanguage p")
-        if desc_el:
-            details['full_description'] = desc_el.text.strip()
+        if script_tag:
+            data = json.loads(script_tag.string)
+            # Correct path based on your Paste file
+            detail_data = data.get("props", {}).get("pageProps", {}).get("detailData", {}).get("realEstate", {})
             
-        feature_elements = soup.select(".details-property_features ul li")
-        feats = [el.text.strip() for el in feature_elements]
-        details['all_features'] = " | ".join(feats)
-
-        # IMAGE EXTRACTION (Regex Bypass)
-        # We grab the JS block and pluck out the image URLs directly, 
-        # bypassing json.loads() since it's a JS object, not valid JSON.
-        pattern = re.compile(r"var adMultimediasInfo = (\{.*?\});", re.DOTALL)
-        match = pattern.search(html_source)
-        if match:
-            js_block = match.group(1)
+            details["description"] = detail_data.get("description", "")
             
-            # Find all strings mapped to imageDataService (with or without quotes around the key)
-            urls = re.findall(r'imageDataService["\']?\s*:\s*["\']([^"\']+)["\']', js_block)
-            
-            # Fallback just in case Idealista changes the key name but keeps the URL structure
-            if not urls:
-                urls = re.findall(r'["\']?(https://img\d\.idealista\.it/[^"\']+(?:jpg|webp))["\']?', js_block)
-            
-            # Deduplicate the list while preserving order
-            clean_urls =[]
-            for u in urls:
-                if u not in clean_urls:
-                    clean_urls.append(u)
-                    
-            details['image_urls'] = clean_urls
+            # The properties list often contains the actual feature tags
+            properties = detail_data.get("properties", [])
+            if properties:
+                main_prop = properties[0]
+                # Extract structured features
+                feats = []
+                for f in main_prop.get("primaryFeatures", []):
+                    if f.get("name"): feats.append(f.get("name"))
+                details["all_features"] = " | ".join(feats)
+                
+                # Extract photos
+                photos = main_prop.get("multimedia", {}).get("photos", [])
+                if not photos: # Fallback: sometimes multimedia is directly under detail_data
+                    photos = detail_data.get("multimedia", {}).get("photos", [])
+                
+                for p in photos:
+                    u_map = p.get("urls", {})
+                    # Prefer large, then medium
+                    best_url = u_map.get("large") or u_map.get("medium") or u_map.get("small")
+                    if best_url:
+                        details["image_urls"].append(best_url)
             
     except Exception as e:
-        print(f"      ⚠️ Deep parse error: {e}")
+        print(f"      ⚠️ JSON Data Parse failed: {e}")
     return details
-# --- MAIN ENGINE ---
 
-def run_system(urls, scenario_name, deep_scrape=False):
-    root_folder = os.path.join("scraped_data", f"{scenario_name}_{get_timestamp()}")
+# --- ENGINE ---
+
+def run_system(targets, transaction, filters, scenario_name, deep_scrape=False):
+    timestamp = get_timestamp()
+    root_folder = os.path.join("scraped_data", f"{scenario_name}_{timestamp}")
     img_root = os.path.join(root_folder, "images")
     os.makedirs(img_root, exist_ok=True)
     csv_path = os.path.join(root_folder, "listings.csv")
 
-    with SB(uc=True, user_data_dir=USER_DATA_DIR, browser="chrome") as sb:
-        cdp_active = False
-
-        for start_url in urls:
-            current_url = start_url
+    with SB(uc=True, user_data_dir=USER_DATA_DIR) as sb:
+        for target in targets:
+            current_url = f"https://www.immobiliare.it/{TRANSACTION_MAP[transaction]}/{target}/?{filters}"
+            
             while current_url:
-                print(f"\n🌐 Search Page: {current_url}")
+                print(f"\n🌐 Page: {current_url}")
+                sb.open(current_url)
+                time.sleep(random.uniform(5, 7))
                 
-                # Activate CDP Mode exactly once. Use native CDP sb.open() afterwards.
-                if not cdp_active:
-                    sb.activate_cdp_mode(current_url)
-                    cdp_active = True
-                else:
-                    sb.open(current_url)
+                if "captcha" in sb.get_page_source().lower():
+                    input("🚨 Solve Captcha manually in the browser, then press Enter here...")
+
+                soup = BeautifulSoup(sb.get_page_source(), "html.parser")
+                results_container = soup.select_one('ul[data-cy="listing-search-results"]')
+                
+                if not results_container:
+                    print("❌ Results not found. Ending target.")
+                    break
                     
-                time.sleep(random.uniform(7, 12))
-                
-                html_source = sb.get_page_source()
-                
-                if "geo.captcha-delivery.com" in html_source.lower():
-                    print("🚨 CAPTCHA DETECTED! Solve it now.")
-                    while "geo.captcha-delivery.com" in sb.get_page_source().lower(): 
-                        time.sleep(2)
-                        
-                    # Re-grab source after captcha is solved
-                    html_source = sb.get_page_source()
+                cards = results_container.select('li[id]')
+                page_data = []
 
-                # Parse the page with BeautifulSoup
-                soup = BeautifulSoup(html_source, "html.parser")
-                cards = soup.select("article.item")
-                print(f"   --> Found {len(cards)} listing cards on page.")
-                
-                page_data_list =[]
-
-                # Grab the Next Page URL safely
-                next_btn = soup.select_one(".pagination li.next a")
-                if next_btn:
-                    next_url = next_btn.get("href")
-                    if next_url and not next_url.startswith("http"):
-                        next_url = "https://www.idealista.it" + next_url
-                else:
-                    next_url = None
-
-                # Extract basic data using Soup elements
-                for card in cards:
+                for card in soup.select('li[id]'):
                     item = extract_card_data(card)
-                    if item:
-                        page_data_list.append(item)
+                    if item: page_data.append(item)
 
-                # Deep Scrape sequentially
-                if deep_scrape and page_data_list:
-                    for item in page_data_list:
-                        print(f"   🔎 Deep Scrape: {item['id']}")
-                        sb.open(item['url'])
-                        time.sleep(random.uniform(5, 8))
-                        
-                        deep_html = sb.get_page_source()
-                        deep_info = extract_deep_details(deep_html)
-                        
-                        item['description'] = deep_info['full_description']
-                        item['all_features'] = deep_info['all_features']
-                        
-                        if deep_info['image_urls']:
-                            item['images_folder'] = download_listing_images(
-                                deep_info['image_urls'], item['id'], img_root
-                            )
-                        item.pop('main_image_url', None)
-                elif not deep_scrape and page_data_list:
-                    for item in page_data_list:
-                        if item.get('main_image_url'):
-                            item['images_folder'] = download_listing_images(
-                                [item['main_image_url']], item['id'], img_root
-                            )
-                        item.pop('main_image_url', None)
+                if page_data:
+                    for item in page_data:
+                        if deep_scrape:
+                            print(f"   🔎 Detail: {item['id']}")
+                            sb.open(item['url'])
+                            time.sleep(random.uniform(3, 5))
+                            
+                            deep_info = extract_deep_details(sb.get_page_source())
+                            item.update(deep_info)
+                            # Remove temp thumb if we found better images
+                            item.pop('thumb', None) 
+                            img_list = item.pop('image_urls', [])
+                        else:
+                            # If not deep scraping, just use the thumb we found on the card
+                            img_list = [item.pop('thumb')] if item.get('thumb') else []
+                            item['description'] = "N/A"
+                            item['all_features'] = item.get('features', '')
 
-                # Save Batch
-                if page_data_list:
+                        item['images_folder'] = download_listing_images(img_list, item['id'], img_root)
+
+                    # Save progress
                     file_exists = os.path.isfile(csv_path)
                     with open(csv_path, "a", newline='', encoding='utf-8') as f:
-                        writer = csv.DictWriter(f, fieldnames=page_data_list[0].keys())
+                        writer = csv.DictWriter(f, fieldnames=page_data[0].keys())
                         if not file_exists: writer.writeheader()
-                        writer.writerows(page_data_list)
-                    print(f"✅ Saved {len(page_data_list)} listings.")
+                        writer.writerows(page_data)
+                    print(f"✅ Saved {len(page_data)} listings.")
 
-                current_url = next_url 
-
-            time.sleep(random.uniform(30, 60))
-
-# --- CLI & SETUP ---
+                # Next Page logic
+                next_btn = soup.select_one('div[data-cy="pagination-next"] a')
+                if next_btn and "pag=" in next_btn.get("href", ""):
+                    current_url = urljoin("https://www.immobiliare.it", next_btn.get("href"))
+                else:
+                    current_url = None
 
 def main():
     parser = argparse.ArgumentParser()
@@ -234,19 +215,13 @@ def main():
     with open(args.config, "r") as f:
         conf = yaml.safe_load(f)
     
-    tx_path = TRANSACTION_MAP.get(conf.get('transaction_type', 'buy'), "vendita-case")
-    filters = conf.get("url_filters", "").strip("/")
-    
-    if conf.get('provinces') == 'all':
-        with open("provinces.txt", "r") as f:
-            prov_list =[l.strip().lower() for l in f if l.strip()]
-    else:
-        prov_list = conf.get('provinces', [])
-
-    urls =[f"https://www.idealista.it/{tx_path}/{p}-provincia/{filters}/" for p in prov_list]
-    scenario_filename = os.path.splitext(os.path.basename(args.config))[0]
-    
-    run_system(urls, scenario_filename, deep_scrape=conf.get('deep_scrape', False))
+    run_system(
+        targets=conf.get('targets', []),
+        transaction=conf.get('transaction_type', 'buy'),
+        filters=conf.get('url_filters', ''),
+        scenario_name=os.path.splitext(os.path.basename(args.config))[0],
+        deep_scrape=conf.get('deep_scrape', False)
+    )
 
 if __name__ == "__main__":
     main()
